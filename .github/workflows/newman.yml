@@ -11,11 +11,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: newman-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   newman:
     name: Run Newman collection
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      has_report: ${{ steps.report.outputs.has_report }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -25,20 +31,72 @@ jobs:
         with:
           node-version: 20
 
-      - name: Install Newman 6
-        run: npm install -g newman@6
+      - name: Install Newman 6 and htmlextra reporter
+        run: npm install -g newman@6 newman-reporter-htmlextra@1.23.1
 
+      # Failures must not stop the report steps below, so the result of this
+      # step is checked at the very end of the job instead.
       - name: Run collection
+        id: newman
+        continue-on-error: true
         run: |
-          mkdir -p reports
+          mkdir -p reports/html
           newman run collections/petstore-collection.json \
-            --reporters cli,json \
-            --reporter-json-export reports/newman-report.json
+            --reporters cli,json,htmlextra \
+            --reporter-json-export reports/newman-report.json \
+            --reporter-htmlextra-export reports/html/index.html \
+            --reporter-htmlextra-title "Petstore v3 - API regression"
 
-      - name: Upload JSON report
+      - name: Check that the HTML report exists
+        id: report
+        if: always()
+        run: |
+          if [ -s reports/html/index.html ]; then
+            echo "has_report=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_report=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::HTML report was not generated"
+          fi
+
+      - name: Upload reports (JSON + HTML)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: newman-json-report
-          path: reports/newman-report.json
+          name: newman-reports
+          path: |
+            reports/newman-report.json
+            reports/html/index.html
           if-no-files-found: warn
+
+      - name: Upload HTML report for GitHub Pages
+        if: always() && steps.report.outputs.has_report == 'true'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: reports/html
+
+      - name: Fail the job if Newman failed
+        if: steps.newman.outcome == 'failure'
+        run: |
+          echo "::error::Newman reported failures (see the log above and the report)"
+          exit 1
+
+  deploy-pages:
+    name: Publish report to GitHub Pages
+    needs: newman
+    # Runs even when assertions failed, but only on main and only if a report exists.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.newman.outputs.has_report == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
